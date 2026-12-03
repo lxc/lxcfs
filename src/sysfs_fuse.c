@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <libgen.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -32,73 +33,87 @@
 #include "sysfs_fuse.h"
 
 #include "bindings.h"
+#include "cpuset_parse.h"
 #include "memory_utils.h"
 #include "cgroups/cgroup.h"
+#include "cgroups/cgroup_utils.h"
 #include "lxcfs_fuse_compat.h"
 #include "utils.h"
 
 static off_t get_sysfile_size(const char *which);
-static int do_cpuset_read(char *cg, char *cpu_cg, char *buf, size_t buflen)
+
+#define SYS_CPU_DIR		"/sys/devices/system/cpu/"
+#define SYS_CPU_DIR_LEN		STRLITERALLEN(SYS_CPU_DIR)
+#define SYS_CPU_ONLINE_PATH	SYS_CPU_DIR "online"
+#define SYS_CPU_OFFLINE_PATH	SYS_CPU_DIR "offline"
+
+/* Parse "/sys/devices/system/cpu/cpuN" and hand back the trailing part. */
+static bool sys_cpu_index(const char *path, int *cpu, const char **rest)
 {
-        __do_free char *cpuset = NULL;
-        struct fuse_context *fc = fuse_get_context();
-        struct lxcfs_opts *opts = (struct lxcfs_opts *)fc->private_data;
-        int max_cpus = 0;
-        ssize_t total_len = 0;
-        bool use_view;
+	const char prefix[] = SYS_CPU_DIR "cpu";
+	char *end;
+	long nr;
 
-        cpuset = get_cpuset(cg);
-        if (!cpuset)
-                return 0;
+	if (strncmp(path, prefix, sizeof(prefix) - 1) != 0)
+		return false;
 
-        if (cgroup_ops->can_use_cpuview(cgroup_ops) && opts && opts->use_cfs)
-                use_view = true;
-        else
-                use_view = false;
+	path += sizeof(prefix) - 1;
+	if (!isdigit((unsigned char)*path))
+		return false;
 
-        if (use_view)
-                max_cpus = max_cpu_count(cg, cpu_cg);
+	errno = 0;
+	nr = strtol(path, &end, 10);
+	if (errno == ERANGE || nr > INT_MAX)
+		return false;
 
-        if (use_view) {
-                if (max_cpus > 1)
-                        total_len = snprintf(buf, buflen, "0-%d\n", max_cpus - 1);
-                else
-                        total_len = snprintf(buf, buflen, "0\n");
-        } else {
-                total_len = snprintf(buf, buflen, "%s\n", cpuset);
-        }
-        if (total_len < 0 || (size_t)total_len >= buflen)
-                return log_error(0, "Failed to write to cache");
-
-        return total_len;
+	*cpu = (int)nr;
+	*rest = end;
+	return true;
 }
 
-static int sys_devices_system_cpu_online_read(char *buf, size_t size,
-					      off_t offset,
-					      struct fuse_file_info *fi)
+static bool is_cpu_online_file(const char *path, int *cpu)
 {
-	__do_free char *cg = NULL, *cpu_cg = NULL;
+	const char *rest;
+	int nr;
+
+	if (!sys_cpu_index(path, &nr, &rest) || strcmp(rest, "/online") != 0)
+		return false;
+
+	if (cpu)
+		*cpu = nr;
+	return true;
+}
+
+static bool is_cpu_dir(const char *path, int *cpu)
+{
+	const char *rest;
+	int nr;
+
+	if (!sys_cpu_index(path, &nr, &rest) || *rest != '\0')
+		return false;
+
+	if (cpu)
+		*cpu = nr;
+	return true;
+}
+
+static bool is_virtual_cpu_file(const char *path)
+{
+	int cpu;
+
+	return strcmp(path, SYS_CPU_ONLINE_PATH) == 0 ||
+	       strcmp(path, SYS_CPU_OFFLINE_PATH) == 0 ||
+	       is_cpu_online_file(path, &cpu);
+}
+
+/* Return -ENODATA if we cannot determine a container view. */
+static int sys_cpu_online_mask(char **mask)
+{
+	__do_free char *cg = NULL, *cpu_cg = NULL, *cpuset = NULL;
 	struct fuse_context *fc = fuse_get_context();
-	struct file_info *d = INTTYPE_TO_PTR(fi->fh);
-	char *cache = d->buf;
+	struct lxcfs_opts *opts = fc->private_data;
 	pid_t initpid;
-	ssize_t total_len = 0;
-
-	if (offset) {
-		size_t left;
-
-		if (!d->cached)
-			return 0;
-
-		if (offset > d->size)
-			return -EINVAL;
-
-		left = d->size - offset;
-		total_len = left > size ? size : left;
-		memcpy(buf, cache + offset, total_len);
-
-		return total_len;
-	}
+	int max_cpus;
 
 	initpid = lookup_initpid_in_store(fc->pid);
 	if (initpid <= 1 || is_shared_pidns(initpid))
@@ -106,47 +121,126 @@ static int sys_devices_system_cpu_online_read(char *buf, size_t size,
 
 	cg = get_pid_cgroup(initpid, "cpuset");
 	if (!cg)
-		return read_file_fuse("/sys/devices/system/cpu/online", buf, size, d);
+		return -ENODATA;
 	prune_init_slice(cg);
+	cpuset = get_cpuset(cg);
+	if (!cpuset)
+		return -ENODATA;
+
+	if (!*cpuset || !opts || !opts->use_cfs || !cgroup_ops->can_use_cpuview(cgroup_ops)) {
+		*mask = move_ptr(cpuset);
+		return 0;
+	}
+
 	cpu_cg = get_pid_cgroup(initpid, "cpu");
 	if (!cpu_cg)
-		return read_file_fuse("/sys/devices/system/cpu/online", buf, size, d);
+		return -ENODATA;
 	prune_init_slice(cpu_cg);
-	total_len = do_cpuset_read(cg, cpu_cg, d->buf, d->buflen);
+	max_cpus = max_cpu_count(cg, cpu_cg);
+	if (max_cpus > 1) {
+		if (asprintf(mask, "0-%d", max_cpus - 1) >= 0)
+			return 0;
+		*mask = NULL;
+		return -ENOMEM;
+	}
 
-	d->size = (int)total_len;
-	d->cached = 1;
-
-	if ((size_t)total_len > size)
-		total_len = size;
-
-	memcpy(buf, d->buf, total_len);
-
-	return total_len;
+	*mask = strdup("0");
+	return *mask ? 0 : -ENOMEM;
 }
 
-static int sys_devices_system_cpu_online_getsize(const char *path)
+/* The host's offline list can extend beyond both present and possible. */
+static char *sys_cpu_offline_mask(const char *mask)
 {
-        __do_free char *cg = NULL, *cpu_cg = NULL;
-        struct fuse_context *fc = fuse_get_context();
-        pid_t initpid;
-        char buf[BUF_RESERVE_SIZE];
-        int buflen = sizeof(buf);
+	__do_free char *online = read_file_strip_newline(SYS_CPU_ONLINE_PATH);
+	__do_free char *offline = read_file_strip_newline(SYS_CPU_OFFLINE_PATH);
+	__do_free char *domain = NULL;
 
-        initpid = lookup_initpid_in_store(fc->pid);
-        if (initpid <= 1 || is_shared_pidns(initpid))
-                initpid = fc->pid;
+	if (!online || !offline)
+		return NULL;
+	domain = lxc_string_join(",", (const char *[]){online, offline, NULL}, false);
+	if (!domain)
+		return NULL;
+	return cpuset_complement(domain, mask);
+}
 
-        cg = get_pid_cgroup(initpid, "cpuset");
-        if (!cg)
-                return get_sysfile_size(path);
-        cpu_cg = get_pid_cgroup(initpid, "cpu");
-        if (!cpu_cg)
-                return get_sysfile_size(path);
-        prune_init_slice(cg);
-        prune_init_slice(cpu_cg);
+static int sys_virtual_cpu_file(const char *path, char **content)
+{
+	__do_free char *mask = NULL, *offline = NULL;
+	const char *value;
+	int cpu, ret;
 
-        return do_cpuset_read(cg, cpu_cg, buf, buflen);
+	ret = sys_cpu_online_mask(&mask);
+	if (ret < 0)
+		return ret;
+	if (is_cpu_online_file(path, &cpu)) {
+		value = cpu_in_cpuset(cpu, mask) ? "1" : "0";
+	} else if (strcmp(path, SYS_CPU_OFFLINE_PATH) == 0) {
+		offline = sys_cpu_offline_mask(mask);
+		if (!offline)
+			return errno ? -errno : -EIO;
+		value = offline;
+	} else {
+		value = mask;
+	}
+
+	ret = asprintf(content, "%s\n", value);
+	if (ret < 0) {
+		*content = NULL;
+		return -ENOMEM;
+	}
+	return ret;
+}
+
+static int sys_virtual_cpu_size(const char *path)
+{
+	__do_free char *content = NULL;
+
+	return sys_virtual_cpu_file(path, &content);
+}
+
+static int sys_cpu_file_read(const char *path, char *buf, size_t size,
+			     off_t offset, struct file_info *d)
+{
+	static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+	__do_free char *content = NULL;
+	int len;
+
+	if (offset < 0)
+		return -EINVAL;
+
+	/*
+	 * Refresh at offset zero; concurrent preads share the handle's snapshot.
+	 * Keep cgroup and sysfs I/O outside the lock.
+	 */
+	pthread_mutex_lock(&cache_lock);
+	if (!offset || !d->cached) {
+		pthread_mutex_unlock(&cache_lock);
+		len = sys_virtual_cpu_file(path, &content);
+		if (len == -ENODATA) {
+			content = read_file(path);
+			if (!content)
+				return errno ? -errno : -EIO;
+			len = strlen(content);
+		}
+		if (len < 0)
+			return len;
+
+		pthread_mutex_lock(&cache_lock);
+		if (!offset || !d->cached) {
+			free(d->buf);
+			d->buf = move_ptr(content);
+			d->buflen = len + 1;
+			d->size = len;
+			d->cached = 1;
+		}
+	}
+	len = offset >= d->size ? 0 : d->size - offset;
+	if (size < (size_t)len)
+		len = size;
+	if (len)
+		memcpy(buf, d->buf + offset, len);
+	pthread_mutex_unlock(&cache_lock);
+	return len;
 }
 
 static int filler_sys_devices_system_cpu(const char *path, void *buf,
@@ -232,7 +326,10 @@ static int sys_getattr_legacy(const char *path, struct stat *sb)
 	}
 
 	if (strcmp(path, "/sys/devices/system/cpu/online") == 0) {
-		sb->st_size = sys_devices_system_cpu_online_getsize(path);
+		int len = sys_virtual_cpu_size(path);
+		if (len < 0 && len != -ENODATA)
+			return len;
+		sb->st_size = len < 0 ? get_sysfile_size(path) : len;
 		sb->st_mode = S_IFREG | 00444;
 		sb->st_nlink = 1;
 		return 0;
@@ -260,6 +357,20 @@ __lxcfs_fuse_ops int sys_getattr(const char *path, struct stat *sb)
 	sb->st_uid = sb->st_gid = 0;
 	sb->st_atim = sb->st_mtim = sb->st_ctim = now;
 
+	/* Some virtual CPU files have no host counterpart, e.g. cpu0/online. */
+	if (is_virtual_cpu_file(path)) {
+		int vlen = sys_virtual_cpu_size(path);
+
+		if (vlen < 0 && vlen != -ENODATA)
+			return vlen;
+		if (vlen >= 0) {
+			sb->st_size = vlen;
+			sb->st_mode = S_IFREG | 00444;
+			sb->st_nlink = 1;
+			return 0;
+		}
+	}
+
 	ret = get_st_mode(path, &st_mode);
 	if (ret)
 		return -ENOENT;
@@ -271,10 +382,7 @@ __lxcfs_fuse_ops int sys_getattr(const char *path, struct stat *sb)
 	}
 
 	if (S_ISREG(st_mode) || S_ISLNK(st_mode)) {
-                if (strcmp(path, "/sys/devices/system/cpu/online") == 0)
-                        sb->st_size = sys_devices_system_cpu_online_getsize(path);
-                else
-                        sb->st_size = get_sysfile_size(path);
+		sb->st_size = get_sysfile_size(path);
 		sb->st_mode = st_mode;
 		sb->st_nlink = 1;
 		return 0;
@@ -396,17 +504,39 @@ __lxcfs_fuse_ops int sys_readdir(const char *path, void *buf,
 		    dir_filler(filler, buf, "..",	0) != 0)
 			return -ENOENT;
 		return filler_sys_devices_system_cpu(path, buf, filler);
-	case LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_SUBDIR:
+	case LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_SUBDIR: {
+		int cpu, ret;
+		bool cpu_dir, has_online = false;
+		char online_path[PATH_MAX];
+
+		cpu_dir = is_cpu_dir(path, &cpu);
 		dirp = opendir_flags(path, O_CLOEXEC | O_NOFOLLOW);
 		if (!dirp)
 			return -errno;
 
 		while ((dirent = readdir(dirp))) {
+			if (cpu_dir && strcmp(dirent->d_name, "online") == 0)
+				has_online = true;
 			if (dirent_fillerat(filler, dirp, dirent, buf, 0) != 0)
+				return -ENOENT;
+		}
+
+		/*
+		 * The boot CPU has no "online" attribute in real sysfs. Add the
+		 * virtual one so consumers counting online CPUs don't count
+		 * CPU 0 as active when it isn't in the container's cpuset.
+		 */
+		if (cpu_dir && !has_online) {
+			ret = snprintf(online_path, sizeof(online_path), "%s/online", path);
+			if (ret < 0 || (size_t)ret >= sizeof(online_path))
+				return -ENOENT;
+			if (sys_virtual_cpu_size(online_path) >= 0 &&
+			    dir_filler(filler, buf, "online", 0) != 0)
 				return -ENOENT;
 		}
 		return 0;
 	}
+}
 
 	return -EINVAL;
 }
@@ -478,19 +608,21 @@ __lxcfs_fuse_ops int sys_open(const char *path, struct fuse_file_info *fi)
 	if (!liblxcfs_can_use_sys_cpu())
 		return sys_open_legacy(path, fi);
 
-	if (strcmp(path, "/sys/devices/system/cpu/online") == 0) {
+	if (strcmp(path, SYS_CPU_ONLINE_PATH) == 0) {
 		type = LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_ONLINE;
-	} else if (strncmp(path, "/sys/devices/system/cpu/",
-			   STRLITERALLEN("/sys/devices/system/cpu/")) == 0) {
+	} else if (strncmp(path, SYS_CPU_DIR, SYS_CPU_DIR_LEN) == 0) {
 		int ret;
 		mode_t st_mode;
 
 		ret = get_st_mode(path, &st_mode);
-		if (ret)
-			return ret;
-
-		if (S_ISREG(st_mode))
+		if (ret) {
+			/* A CPU without a host online attribute may have a virtual one. */
+			if (!is_cpu_online_file(path, NULL) || sys_virtual_cpu_size(path) < 0)
+				return ret;
 			type = LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_SUBFILE;
+		} else if (S_ISREG(st_mode)) {
+			type = LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_SUBFILE;
+		}
 	}
 	if (type == -1)
 		return -ENOENT;
@@ -591,30 +723,11 @@ __lxcfs_fuse_ops int sys_access(const char *path, int mask)
 	if (!liblxcfs_can_use_sys_cpu())
 		return sys_access_legacy(path, mask);
 
+	if (is_cpu_online_file(path, NULL) && access(path, F_OK) != 0 &&
+	    sys_virtual_cpu_size(path) >= 0)
+		return (mask & ~R_OK) != 0 ? -EACCES : 0;
+
 	return access(path, mask);
-}
-
-static int sys_read_legacy(const char *path, char *buf, size_t size,
-			   off_t offset, struct fuse_file_info *fi)
-{
-	struct file_info *f = INTTYPE_TO_PTR(fi->fh);
-
-	switch (f->type) {
-	case LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_ONLINE:
-		if (liblxcfs_functional())
-			return sys_devices_system_cpu_online_read(buf, size, offset, fi);
-
-		return read_file_fuse_with_offset(LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_ONLINE_PATH,
-						  buf, size, offset, f);
-	case LXC_TYPE_SYS_DEVICES:
-		break;
-	case LXC_TYPE_SYS_DEVICES_SYSTEM:
-		break;
-	case LXC_TYPE_SYS_DEVICES_SYSTEM_CPU:
-		break;
-	}
-
-	return -EINVAL;
 }
 
 __lxcfs_fuse_ops int sys_read(const char *path, char *buf, size_t size,
@@ -625,15 +738,16 @@ __lxcfs_fuse_ops int sys_read(const char *path, char *buf, size_t size,
 	if (!liblxcfs_functional())
 		return -EIO;
 
-	if (!liblxcfs_can_use_sys_cpu())
-		return sys_read_legacy(path, buf, size, offset, fi);
-
 	switch (f->type) {
 	case LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_ONLINE:
-		return sys_devices_system_cpu_online_read(buf, size, offset, fi);
+		return sys_cpu_file_read(path, buf, size, offset, f);
 	case LXC_TYPE_SYS_DEVICES_SYSTEM_CPU_SUBFILE:
+		if (!liblxcfs_can_use_sys_cpu())
+			return -EINVAL;
+		if (is_virtual_cpu_file(path))
+			return sys_cpu_file_read(path, buf, size, offset, f);
 		return read_file_fuse_with_offset(path, buf, size, offset, f);
+	default:
+		return -EINVAL;
 	}
-
-	return -EINVAL;
 }
