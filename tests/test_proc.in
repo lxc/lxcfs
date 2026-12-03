@@ -57,6 +57,63 @@ grep -q "^processor.*0$" "${LXCFSDIR}"/proc/cpuinfo || grep -q "^processor 0:.*"
 echo "==> Testing /sys/devices/system/cpu/online"
 [ "$(cat "${LXCFSDIR}"/sys/devices/system/cpu/online)" = "$(cat ${cpupath}/lxcfs_test_proc/cpuset.cpus)" ]
 
+expand_cpulist() {
+    awk -F, '{for (i = 1; i <= NF; i++) {
+        n = split($i, r, "-")
+        for (id = r[1] + 0; id <= r[n] + 0; id++) print id
+    }}' "$@"
+}
+
+check_cpu_view() {
+    echo "==> Testing sysfs and /proc/stat with only CPU $1 online"
+    [ "$(cat "$cpu/online")" = "$1" ]
+    [ "$(awk '/^cpu[0-9]+ / {print substr($1, 4)}' "$LXCFSDIR/proc/stat")" = "$1" ]
+    expected=$(printf '%s\n' "$host_cpus" | awk -v online="$1" '$1 != online')
+    offline=$(expand_cpulist "$cpu/offline")
+    [ "$offline" = "$expected" ]
+
+    [ -d "$cpu/cpu$1" ]
+    for dir in "$cpu"/cpu[0-9]*; do
+        [ -d "$dir" ] || continue
+        value=0
+        if [ "$dir" = "$cpu/cpu$1" ]; then value=1; fi
+        [ "$(cat "$dir/online")" = "$value" ]
+    done
+}
+
+check_cpu_snapshot() (
+    echo "==> Testing partial reads of cpu/online across a cpuset change"
+    cpuset=$cpupath/lxcfs_test_proc/cpuset.cpus
+    saved=$(cat "$cpuset")
+    trap 'echo "$saved" > "$cpuset"' 0
+    trap 'exit 1' HUP INT TERM
+
+    echo "0,$1" > "$cpuset"
+    before=$(cat "$cpu/online")
+    exec 3< "$cpu/online"
+    first=$(dd bs=1 count=1 <&3 2>/dev/null)
+    [ "$first" = 0 ]
+    echo "$1" > "$cpuset"
+    check_cpu_view "$1"
+    IFS= read -r rest <&3
+    [ "$first$rest" = "$before" ]
+)
+
+# Old libfuse without d_type only exposes the cpu/online file itself.
+host=/sys/devices/system/cpu
+cpu=$LXCFSDIR$host
+if [ -d "$cpu/cpu0" ]; then
+    host_cpus=$(expand_cpulist "$host/online" "$host/offline")
+    host_cpus=$(printf '%s\n' "$host_cpus" | sort -nu)
+    check_cpu_view 0
+
+    if [ -z "${lxcfs_enable_cfs:-}" ]; then
+        effective=$(expand_cpulist "$cpupath/cpuset.cpus.effective")
+        other=$(printf '%s\n' "$effective" | awk '$1 != 0 {print; exit}')
+        if [ -n "$other" ]; then check_cpu_snapshot "$other"; fi
+    fi
+fi
+
 # Test stat
 echo "==> Testing /proc/stat"
 [ "$(grep "^cpu" "${LXCFSDIR}"/proc/stat | wc -l)" = "2" ]

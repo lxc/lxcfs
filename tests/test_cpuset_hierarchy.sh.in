@@ -68,6 +68,11 @@ cgroups_setup_callback() {
 
 	echo '0,1,2,3' > "/sys/fs/cgroup/${cg1}/${cg2}/cpuset.cpus"
 	echo '+cpuset' > "/sys/fs/cgroup/${cg1}/${cg2}/cgroup.subtree_control"
+
+	# With nsdelegate, cpuset.cpus at the namespace root is writable only from outside.
+	if [ -z "${lxcfs_enable_cfs:-}" ]; then
+		echo '0-3' > "/sys/fs/cgroup/${cg1}/${cg2}/${cg3}/cpuset.cpus"
+	fi
 }
 
 #
@@ -95,6 +100,13 @@ echo 1 > "/sys/fs/cgroup/init.scope/cgroup.procs"
 # Finally, we can enable cpuset controller in root cgroup of the container (cg1/cg2/cg3)
 cat /sys/fs/cgroup/cgroup.procs
 echo '+cpuset' > "/sys/fs/cgroup/cgroup.subtree_control"
+
+# The parent allows 0,2-3 even though the container requests 0-3.
+if [ -z "${lxcfs_enable_cfs:-}" ]; then
+	[ "$(cat /sys/fs/cgroup/cpuset.cpus)" = "0-3" ]
+	[ "$(cat /sys/fs/cgroup/cpuset.cpus.effective)" = "0,2-3" ]
+	[ "$(cat "${LXCFSDIR}/sys/devices/system/cpu/online")" = "0,2-3" ]
+fi
 
 echo '0,2' > "/sys/fs/cgroup/${cg4}/cpuset.cpus"
 echo '+cpuset' > "/sys/fs/cgroup/${cg4}/cgroup.subtree_control"

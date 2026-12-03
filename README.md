@@ -20,11 +20,21 @@ such as:
 /proc/pressure/cpu
 /proc/pressure/memory
 /sys/devices/system/cpu/online
+/sys/devices/system/cpu/offline
+/sys/devices/system/cpu/cpu*/online
 ```
 
 are container aware such that the values displayed (e.g. in `/proc/uptime`)
 really reflect how long the container is running and not how long the host is
 running.
+
+The `offline` mask and the per-CPU `cpu*/online` files are derived from the
+same CPU list as `online`, so tools which count online CPUs agree with the
+number of CPUs reported by `/proc/stat`. `online` uses the effective cpuset
+(or its quota-limited virtual numbering with `--enable-cfs`); `offline` also
+includes host offline IDs outside `present`. The `cpuN` directories, `possible`
+and `present` are left as on the host: real sysfs keeps the directory of an
+offlined CPU, and filtering them has caused JVM regressions in the past.
 
 Prior to the implementation of cgroup namespaces by Serge Hallyn `LXCFS` also
 provided a container aware `cgroupfs` tree. It took care that the container

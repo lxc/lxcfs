@@ -429,22 +429,6 @@ static int cgfsng_get_memory_stats(struct cgroup_ops *ops, const char *cgroup,
 	return cgfsng_get_memory(ops, cgroup, "memory.stat", value);
 }
 
-static char *readat_cpuset(int cgroup_fd)
-{
-	__do_free char *val = NULL;
-
-	val = readat_file(cgroup_fd, "cpuset.cpus");
-	if (val && strcmp(val, "") != 0)
-		return move_ptr(val);
-
-	free_disarm(val);
-	val = readat_file(cgroup_fd, "cpuset.cpus.effective");
-	if (val && strcmp(val, "") != 0)
-		return move_ptr(val);
-
-	return NULL;
-}
-
 static int cgfsng_get_cpuset_cpus(struct cgroup_ops *ops, const char *cgroup,
 				  char **value)
 {
@@ -469,33 +453,26 @@ static int cgfsng_get_cpuset_cpus(struct cgroup_ops *ops, const char *cgroup,
 	if (cgroup_fd < 0)
 		return -1;
 
-	v = readat_cpuset(cgroup_fd);
-	if (v) {
-		*value = v;
-		return ret;
-	}
-
 	/*
-	 * cpuset.cpus and cpuset.cpus.effective are empty so we need to look
-	 * the nearest ancestor with a non-empty cpuset.cpus{.effective} file.
+	 * The controller may only be enabled on an ancestor. Its effective set
+	 * already accounts for parent restrictions and host CPU hotplug.
 	 */
 	for (;;) {
-		int fd;
+		__do_close int fd = -EBADF;
 
-		fd = openat_safe(cgroup_fd, "../");
-		if (fd < 0 || !is_cgroup2_fd(fd))
-			return -1;
-
-		close_prot_errno_replace(cgroup_fd, fd);
-
-		v = readat_cpuset(fd);
+		v = readat_file(cgroup_fd, "cpuset.cpus.effective");
 		if (v) {
 			*value = v;
 			return ret;
 		}
-	}
+		if (errno != ENOENT)
+			return -1;
 
-	return -1;
+		fd = openat_safe(cgroup_fd, "../");
+		if (fd < 0 || !is_cgroup2_fd(fd))
+			return -1;
+		close_prot_errno_replace(cgroup_fd, move_fd(fd));
+	}
 }
 
 static int cgfsng_get_io(struct cgroup_ops *ops, const char *cgroup,
