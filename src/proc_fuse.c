@@ -155,13 +155,9 @@ __lxcfs_fuse_ops int proc_getattr(const char *path, struct stat *sb)
 	    strcmp(path, "/proc/swaps")		== 0 ||
 	    strcmp(path, "/proc/loadavg")	== 0 ||
 	    strcmp(path, "/proc/slabinfo")	== 0) {
-		if (liblxcfs_functional()) {
-			if (!can_access_personality())
-				return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
-			sb->st_size = get_procfile_size_with_personality(path);
-		}
-		else
-			sb->st_size = get_procfile_size(path);
+		if (liblxcfs_functional() && !can_access_personality())
+			return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
+		sb->st_size = 0;
 		sb->st_mode = S_IFREG | 00444;
 		sb->st_nlink = 1;
 		return 0;
@@ -169,13 +165,9 @@ __lxcfs_fuse_ops int proc_getattr(const char *path, struct stat *sb)
 	if (strcmp(path, "/proc/pressure/io")		== 0 ||
 	    strcmp(path, "/proc/pressure/cpu")		== 0 ||
 	    strcmp(path, "/proc/pressure/memory")	== 0) {
-		if (liblxcfs_functional()) {
-			if (!can_access_personality())
-				return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
-			sb->st_size = get_procfile_size_with_personality(path);
-		}
-		else
-			sb->st_size = get_procfile_size(path);
+		if (liblxcfs_functional() && !can_access_personality())
+			return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
+		sb->st_size = 0;
 		/* TODO: read-only now, will be writable after monitoring support */
 		sb->st_mode = S_IFREG | 00444;
 		sb->st_nlink = 1;
