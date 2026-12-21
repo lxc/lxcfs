@@ -126,6 +126,70 @@ static off_t get_procfile_size_with_personality(const char *path)
 	return procfile_size_ret;
 }
 
+/*
+ Computing st_size means reading the whole host file, which is slow for
+ /proc/slabinfo. When many callers call stat on the same file at once (df in
+ many containers), let them share one read instead of doing one each.
+ st_size can't just be 0: sendfile/splice won't work with a 0, they need
+ a size.
+ */
+struct size_cache {
+	const char *path;
+	pthread_mutex_t lock;
+	uint64_t start, finish;	/* last computation, in ns */
+	off_t size;
+};
+
+/* Files whose size is cached. Not cpuinfo: its size depends on the caller. */
+static struct size_cache size_caches[] = {
+	{ .path = "/proc/meminfo",   .lock = PTHREAD_MUTEX_INITIALIZER },
+	{ .path = "/proc/uptime",    .lock = PTHREAD_MUTEX_INITIALIZER },
+	{ .path = "/proc/stat",      .lock = PTHREAD_MUTEX_INITIALIZER },
+	{ .path = "/proc/diskstats", .lock = PTHREAD_MUTEX_INITIALIZER },
+	{ .path = "/proc/swaps",     .lock = PTHREAD_MUTEX_INITIALIZER },
+	{ .path = "/proc/loadavg",   .lock = PTHREAD_MUTEX_INITIALIZER },
+	{ .path = "/proc/slabinfo",  .lock = PTHREAD_MUTEX_INITIALIZER },
+};
+
+static struct size_cache *find_size_cache(const char *path)
+{
+	for (size_t i = 0; i < sizeof(size_caches) / sizeof(size_caches[0]); ++i)
+		if (strcmp(path, size_caches[i].path) == 0)
+			return &size_caches[i];
+
+	return NULL;
+}
+
+static uint64_t monotonic_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static int get_procfile_size_cached(struct size_cache *c, off_t *size)
+{
+	uint64_t arrived = monotonic_ns();
+
+	if (mutex_lock_interruptible(&c->lock))
+		return -EINTR;
+
+	/*
+	 Reuse the size if it was computed while waiting for the lock, or
+	 just before: requests queued behind a slow computation only reach after it is done.
+	 */
+	if (arrived > c->finish + (c->finish - c->start)) {
+		c->start = monotonic_ns();
+		c->size = get_procfile_size(c->path);
+		c->finish = monotonic_ns();
+	}
+	*size = c->size;
+
+	pthread_mutex_unlock(&c->lock);
+	return 0;
+}
+
 __lxcfs_fuse_ops int proc_getattr(const char *path, struct stat *sb)
 {
 	struct timespec now;
@@ -155,9 +219,18 @@ __lxcfs_fuse_ops int proc_getattr(const char *path, struct stat *sb)
 	    strcmp(path, "/proc/swaps")		== 0 ||
 	    strcmp(path, "/proc/loadavg")	== 0 ||
 	    strcmp(path, "/proc/slabinfo")	== 0) {
-		if (liblxcfs_functional() && !can_access_personality())
-			return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
-		sb->st_size = 0;
+		if (liblxcfs_functional()) {
+			if (!can_access_personality())
+				return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
+			struct size_cache *c = find_size_cache(path);
+
+			if (!c)
+				sb->st_size = get_procfile_size_with_personality(path);
+			else if (get_procfile_size_cached(c, &sb->st_size) < 0)
+				return -EINTR;
+		}
+		else
+			sb->st_size = get_procfile_size(path);
 		sb->st_mode = S_IFREG | 00444;
 		sb->st_nlink = 1;
 		return 0;
@@ -165,9 +238,13 @@ __lxcfs_fuse_ops int proc_getattr(const char *path, struct stat *sb)
 	if (strcmp(path, "/proc/pressure/io")		== 0 ||
 	    strcmp(path, "/proc/pressure/cpu")		== 0 ||
 	    strcmp(path, "/proc/pressure/memory")	== 0) {
-		if (liblxcfs_functional() && !can_access_personality())
-			return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
-		sb->st_size = 0;
+		if (liblxcfs_functional()) {
+			if (!can_access_personality())
+				return log_error(-EACCES, RESTRICTED_PERSONALITY_ACCESS_POLICY);
+			sb->st_size = get_procfile_size_with_personality(path);
+		}
+		else
+			sb->st_size = get_procfile_size(path);
 		/* TODO: read-only now, will be writable after monitoring support */
 		sb->st_mode = S_IFREG | 00444;
 		sb->st_nlink = 1;
